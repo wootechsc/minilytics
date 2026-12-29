@@ -1,7 +1,7 @@
 // End-to-end test of the MCP server and its OAuth flow against a running self-hosted `wrangler dev`
 // (default http://localhost:8787). Usage: BASE=http://localhost:8787 ADMIN_PASSWORD=change-me node scripts/smoke-mcp.mjs
 import crypto from 'node:crypto';
-import { assertNoUnexpectedRedirect, validateLocalBase } from './smoke-mcp-guard.mjs';
+import { assertConsentRedirect, assertNoUnexpectedRedirect, validateLocalBase } from './smoke-mcp-guard.mjs';
 
 const BASE = validateLocalBase(process.env.BASE ?? 'http://localhost:8787');
 const PASSWORD = process.env.ADMIN_PASSWORD ?? 'change-me';
@@ -105,7 +105,7 @@ const form = new URLSearchParams({ ...Object.fromEntries(q), decision: 'allow' }
 const foreign = await call('/oauth/authorize', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.com' } });
 assert(foreign.status === 403, 'consent from another origin refused');
 const allowed = await call('/oauth/authorize', { method: 'POST', allowRedirectStatuses: [302], body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: BASE } });
-const loc = new URL(allowed.headers.get('location'));
+const loc = assertConsentRedirect(allowed, 'http://localhost:9999/cb');
 assert(allowed.status === 302 && loc.searchParams.get('state') === 'xyz' && loc.searchParams.get('code'), 'approve redirects back with code + state');
 const code = loc.searchParams.get('code');
 
@@ -115,7 +115,7 @@ assert(wrongPkce.status === 400, 'wrong PKCE verifier rejected (and burns the co
 
 // The failed attempt used the code up, so authorize again.
 const again = await call('/oauth/authorize', { method: 'POST', allowRedirectStatuses: [302], body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
-const code2 = new URL(again.headers.get('location')).searchParams.get('code');
+const code2 = assertConsentRedirect(again, 'http://localhost:9999/cb').searchParams.get('code');
 const tok = await tokenReq({ grant_type: 'authorization_code', code: code2, code_verifier: verifier, client_id: reg.body.client_id, redirect_uri: 'http://localhost:9999/cb' });
 assert(tok.status === 200 && tok.body.access_token.startsWith('mla_') && tok.body.refresh_token, 'code exchanged for tokens');
 assert((await tokenReq({ grant_type: 'authorization_code', code: code2, code_verifier: verifier })).status === 400, 'code is single-use');
