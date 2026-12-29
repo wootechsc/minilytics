@@ -1,8 +1,9 @@
 // End-to-end test of the MCP server and its OAuth flow against a running self-hosted `wrangler dev`
 // (default http://localhost:8787). Usage: BASE=http://localhost:8787 ADMIN_PASSWORD=change-me node scripts/smoke-mcp.mjs
 import crypto from 'node:crypto';
+import { assertNoUnexpectedRedirect, validateLocalBase } from './smoke-mcp-guard.mjs';
 
-const BASE = process.env.BASE ?? 'http://localhost:8787';
+const BASE = validateLocalBase(process.env.BASE ?? 'http://localhost:8787');
 const PASSWORD = process.env.ADMIN_PASSWORD ?? 'change-me';
 let cookie = '';
 const assert = (cond, msg) => {
@@ -11,7 +12,8 @@ const assert = (cond, msg) => {
 };
 
 async function call(path, opts = {}) {
-  const res = await fetch(BASE + path, { redirect: 'manual', ...opts, headers: { 'content-type': 'application/json', cookie, ...(opts.headers ?? {}) } });
+  const { allowRedirectStatuses = [], ...fetchOpts } = opts;
+  const res = assertNoUnexpectedRedirect(await fetch(BASE + path, { ...fetchOpts, redirect: 'manual', headers: { 'content-type': 'application/json', cookie, ...(opts.headers ?? {}) } }), allowRedirectStatuses);
   const set = res.headers.get('set-cookie');
   if (set && set.startsWith('ml_auth=')) cookie = set.split(';')[0];
   const text = await res.text();
@@ -26,11 +28,12 @@ async function call(path, opts = {}) {
 
 let rpcId = 0;
 async function mcp(token, method, params) {
-  const res = await fetch(BASE + '/mcp', {
+  const res = assertNoUnexpectedRedirect(await fetch(BASE + '/mcp', {
+    redirect: 'manual',
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}` },
     body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
-  });
+  }));
   return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
 }
 const tool = async (token, name, args = {}) => {
@@ -40,7 +43,7 @@ const tool = async (token, name, args = {}) => {
 };
 
 // ---- discovery and auth challenge
-const noAuth = await fetch(BASE + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+const noAuth = assertNoUnexpectedRedirect(await fetch(BASE + '/mcp', { redirect: 'manual', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
 assert(noAuth.status === 401, '/mcp needs a token');
 assert(/resource_metadata=".*\/.well-known\/oauth-protected-resource"/.test(noAuth.headers.get('www-authenticate') ?? ''), '401 points to protected resource metadata');
 const prm = (await call('/.well-known/oauth-protected-resource')).body;
@@ -62,6 +65,7 @@ assert(tools.length >= 9, `tools/list (${tools.length} tools)`);
 
 const { data: list } = await tool(pat.token, 'list_sites');
 assert(Array.isArray(list.sites), `list_sites (${list.sites.length} sites)`);
+if (!list.sites.length) console.log('skip - site tool checks (no local fixture site seeded)');
 if (list.sites.length) {
   const s = list.sites[0];
   const ov = await tool(pat.token, 'get_overview', { site: s.domain, period: '30d' });
@@ -100,17 +104,17 @@ cookie = savedCookie;
 const form = new URLSearchParams({ ...Object.fromEntries(q), decision: 'allow' });
 const foreign = await call('/oauth/authorize', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.com' } });
 assert(foreign.status === 403, 'consent from another origin refused');
-const allowed = await call('/oauth/authorize', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: BASE } });
+const allowed = await call('/oauth/authorize', { method: 'POST', allowRedirectStatuses: [302], body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: BASE } });
 const loc = new URL(allowed.headers.get('location'));
 assert(allowed.status === 302 && loc.searchParams.get('state') === 'xyz' && loc.searchParams.get('code'), 'approve redirects back with code + state');
 const code = loc.searchParams.get('code');
 
-const tokenReq = (params) => fetch(BASE + '/oauth/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+const tokenReq = (params) => fetch(BASE + '/oauth/token', { redirect: 'manual', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) }).then(async (r) => ({ status: assertNoUnexpectedRedirect(r).status, body: await r.json() }));
 const wrongPkce = await tokenReq({ grant_type: 'authorization_code', code, code_verifier: 'x'.repeat(43), client_id: reg.body.client_id, redirect_uri: 'http://localhost:9999/cb' });
 assert(wrongPkce.status === 400, 'wrong PKCE verifier rejected (and burns the code)');
 
 // The failed attempt used the code up, so authorize again.
-const again = await call('/oauth/authorize', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+const again = await call('/oauth/authorize', { method: 'POST', allowRedirectStatuses: [302], body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
 const code2 = new URL(again.headers.get('location')).searchParams.get('code');
 const tok = await tokenReq({ grant_type: 'authorization_code', code: code2, code_verifier: verifier, client_id: reg.body.client_id, redirect_uri: 'http://localhost:9999/cb' });
 assert(tok.status === 200 && tok.body.access_token.startsWith('mla_') && tok.body.refresh_token, 'code exchanged for tokens');
